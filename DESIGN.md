@@ -379,6 +379,48 @@ When `sync-worker` writes a Portal change to Salesforce, Salesforce emits a webh
 
 ## 10. 6-Hour Salesforce Outage and Backlog Math
 
+### 10.1 Backlog Accumulation & Catch-Up Drain Arithmetic
+Using the locked assumptions from Section 1 (`15 edits/sec` peak, `2 edits/sec` quiet, `1` single-record API call per portal edit, and an **80 RPS** worker ceiling reserving 20 RPS headroom under Salesforce's 100 RPS hard cap):
+
+- **Outage duration:** $6\text{ hours} = 21{,}600\text{ seconds}$
+- **Post-outage SOQL backfill overhead:** Up to $324{,}000$ Salesforce edits occurred during a peak 6-hour window. Using Salesforce's REST Query API (`/services/data/vXX.0/query`, which returns up to **2,000 records** per request via `nextRecordsUrl`), pulling both `Account` and `Contact` changes requires $\lceil 324{,}000 / 2{,}000 \rceil = \mathbf{162\text{ API calls}}$ (~2 seconds of budget at 80 RPS).
+
+| Outage Traffic Scenario | Queued Portal Backlog | Recovery Arrival Rate | Net Drain Rate (`80 - live`) | Time to Fully Drain Backlog |
+| :--- | :--- | :--- | :--- | :--- |
+| **Worst-Case Sustained Peak** (6 hrs @ 15 edits/sec) | $15 \times 21{,}600 = \mathbf{324{,}000\text{ edits}}$ | Peak ($15\text{ edits/sec}$) | $80 - 15 = \mathbf{65\text{ edits/sec}}$ | $324{,}000 / 65 = 4{,}985\text{ s} \approx \mathbf{83.1\text{ min}}$ |
+| **Worst-Case Peak -> Quiet Recovery** (6 hrs @ 15 edits/sec) | $\mathbf{324{,}000\text{ edits}}$ | Quiet ($2\text{ edits/sec}$) | $80 - 2 = \mathbf{78\text{ edits/sec}}$ | $324{,}000 / 78 = 4{,}154\text{ s} \approx \mathbf{69.2\text{ min}}$ |
+| **Realistic Mixed Day** (2 hrs peak @ 15/s + 4 hrs quiet @ 2/s) | $(15 \times 7{,}200) + (2 \times 14{,}400) = \mathbf{136{,}800\text{ edits}}$ | Peak ($15\text{ edits/sec}$) | $\mathbf{65\text{ edits/sec}}$ | $136{,}800 / 65 = 2{,}105\text{ s} \approx \mathbf{35.1\text{ min}}$ |
+| **Realistic Mixed Day -> Quiet Recovery** | $\mathbf{136{,}800\text{ edits}}$ | Quiet ($2\text{ edits/sec}$) | $\mathbf{78\text{ edits/sec}}$ | $136{,}800 / 78 = 1{,}754\text{ s} \approx \mathbf{29.2\text{ min}}$ |
+
+*(Note: Even in the worst-case sustained-peak outage, the entire 6-hour backlog clears in **~83 minutes**—well within the 24-hour operational cycle—while keeping outbound traffic strictly at or below 80 RPS.)*
+
+### 10.2 System Behavior During Outage, Restart, and Recovery
+1. **During the 6-Hour Outage:**
+   - `portal-api` continues accepting user edits in `< 100 ms`, updating Postgres, writing `field_audit_log`, and inserting `PENDING` rows into `sync_outbox`.
+   - After 3 consecutive `5xx`/timeout failures, `sync-worker` opens its circuit breaker and drops to **1 probe call every 15 seconds** so workers do not burn CPU or flood logs.
+   - **Storage & Index Impact:** $324{,}000$ queued `sync_outbox` rows (~500 bytes/row) consume **~160 MB** of disk. Because `idx_outbox_poll` is a partial index (`WHERE status = 'PENDING'`), worker claim queries remain `< 5 ms`.
+2. **Surviving Process Restarts:**
+   - All pending mutations live on disk in `sync_outbox` (nothing is buffered in RAM). If `sync-worker` restarts mid-outage or mid-drain, the startup lease reaper resets any expired `IN_FLIGHT` rows (`next_attempt_at < clock_timestamp()`) back to `PENDING` with zero data loss.
+3. **Recovery & Ramp-Up Sequence:**
+   - Once a probe succeeds with HTTP `200`, `sync-worker` closes the circuit breaker, launches the paginated SOQL backfill (`SystemModstamp >= sync_watermarks.last_successful_webhook_at`) for `Account` first and `Contact` second, and drains `sync_outbox` FIFO at **80 RPS** (enforcing parent `Customer` `CREATE` before dependent `Contact` `CREATE`).
+   - Completed `DONE` rows in `sync_outbox` are retained for 7 days for debugging and pruned via a daily background `DELETE` batch.
+
 ## 11. Observability and Alert Thresholds
 
+Three primary metrics monitor the **30-second sync SLA**, the **100 RPS Salesforce rate ceiling**, and silent pipeline stalls:
+
+| Metric Name | What It Measures | Warning Threshold | Critical Alert (Page On-Call) | Action / Runbook |
+| :--- | :--- | :--- | :--- | :--- |
+| **`sync_outbox_oldest_pending_age_seconds`** | Age (`now() - MIN(created_at)`) of the oldest `PENDING` or `IN_FLIGHT` row in `sync_outbox`. | `> 15s` for 1 min (50% of SLA consumed) | `> 25s` for 1 min (imminent breach of 30s SLA) | Check Salesforce status/circuit breaker; verify `sync-worker` liveness and parent `Customer` dead-letters blocking child `Contacts`. |
+| **`sf_outbound_rate_and_429_ratio`** | Outbound RPS against the 80 RPS token bucket + percentage of `429` / `REQUEST_LIMIT_EXCEEDED` / `5xx` responses. | `> 72 RPS` (90% of cap) for 2 min OR any `429` response | `429`/`5xx` rate `> 2%` over 2 min OR circuit breaker `OPEN` | Confirm token bucket cap (`<= 80 RPS`), inspect `Retry-After` headers, and verify rolling 24-hour org API quota. |
+| **`inbound_webhook_health_and_lag`** | HTTP `5xx` error rate on `POST /webhooks/salesforce` + time since `sync_watermarks.last_successful_webhook_at`. | `5xx > 0.5%` for 2 min OR `DEAD_LETTER` count increases (`>= 1`) | `5xx > 2%` for 2 min OR `0` webhooks received for `> 10 min` during business hours | Inspect Postgres lock contention / pool saturation on `portal-api`; trigger manual SOQL watermark backfill if Salesforce webhook delivery stalled. |
+
 ## 12. Out of Scope
+
+To keep v1 focused on reliable bidirectional field sync within the 30-second SLA and 100 RPS limit, the following capabilities are explicitly excluded:
+
+1. **Record Deletes, Undeletes, and Account Merges:** The specification covers record creation and field updates only. Handling Salesforce `IsDeleted` events, `AccountMerge` winner/loser reparenting, and cascading child `Contact` tombstone rules is deferred to v2.
+2. **Fields and Objects Beyond the 9 Synced Columns:** Custom Salesforce fields, attachments, notes, tasks, and relationships outside `Customer` (`name`, `status`, `owner`) and `Contact` (`full_name`, `phone`, `email`, `city`, `owner`, `customer_id`) are ignored at the API and webhook boundary.
+3. **Initial 5-Million-Record Historical Seed:** Assumes the baseline 5 million Customers and Contacts are already loaded and linked via `sf_id` prior to cutover (handled via a one-time Salesforce Bulk API 2.0 migration job).
+4. **Multi-Org or Multi-Region Active-Active Topologies:** Sync connects one Salesforce production org to one primary PostgreSQL database; multi-org routing and active-active multi-region database conflict resolution are out of scope.
+5. **Admin UI for Dead-Letter Replay:** Permanent `400`/`422` validation failures are quarantined in `sync_outbox` (`status = 'DEAD_LETTER'`) with `last_error` logged and alerted to engineering rather than exposed through a self-service portal UI in v1.
