@@ -216,6 +216,18 @@ CREATE TABLE sync_watermarks (
     last_backfill_cursor       TEXT,
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
+
+-- 7. Outage-safe echo fingerprints written at HTTP dispatch time (Section 9)
+CREATE TABLE outbound_echo_fingerprints (
+    entity_type      VARCHAR(16) NOT NULL CHECK (entity_type IN ('customer', 'contact')),
+    sf_id            VARCHAR(18) NOT NULL,
+    field_name       VARCHAR(64) NOT NULL,
+    value_hash       VARCHAR(64) NOT NULL,
+    expires_at       TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (entity_type, sf_id, field_name)
+);
+
+CREATE INDEX idx_echo_fingerprints_expires ON outbound_echo_fingerprints (expires_at);
 ```
 
 ### 4.2 Key Modeling Decisions
