@@ -225,7 +225,104 @@ CREATE TABLE sync_watermarks (
 
 ## 5. Inbound Path (Salesforce -> Portal)
 
+### 5.1 Step-by-Step Request Lifecycle (`POST /webhooks/salesforce`)
+`portal-api` processes every incoming Salesforce webhook synchronously inside a single PostgreSQL transaction bounded by a **5-second statement timeout** and a dedicated connection pool (max 30 connections):
+
+1. **Verify Signature & Schema (Pre-DB):**
+   - Compute HMAC-SHA256 over the raw request body using the shared webhook secret and compare in constant time against `X-SF-Signature`. Invalid signatures return `401 Unauthorized` immediately without touching PostgreSQL.
+   - Validate required fields (`eventId`, `entityType`, `recordId`, `occurredAt`, `changedBy`, `changedFields`). Malformed payloads return `400 Bad Request`.
+2. **Claim `event_id` Atomically (Deduplication):**
+   - Execute `INSERT INTO inbound_webhook_events (event_id, entity_type, sf_record_id, occurred_at, outcome) VALUES ($1, $2, $3, $4, 'processing') ON CONFLICT (event_id) DO NOTHING`.
+   - If `0` rows are inserted, a duplicate delivery already committed (or is in flight); commit and return `200 OK` immediately.
+3. **Suppress Outbound Echoes (Loop Filter):**
+   - If `changedBy = 'portal-sync@client.example'` (and no secondary non-echo field diff exists; see Section 9), mark `outcome = 'ignored_echo'`, commit, and return `200 OK`.
+4. **Lock Target Row & Handle Parent Dependencies:**
+   - Query `SELECT * FROM customers|contacts WHERE sf_id = $1 FOR UPDATE`.
+   - **If no row exists (Inbound Create):** Generate a new internal `id` (`UUID`). For a `Contact`, resolve `customer_id` via `SELECT id FROM customers WHERE sf_id = :parent_customer_sf_id`. If the parent `Customer` has not arrived yet, roll back the transaction (removing the `inbound_webhook_events` row) and return `503 Service Unavailable` so Salesforce's webhook retry redelivers the child `Contact` once the parent `Customer` commits.
+5. **Diff Snapshot (Full-Record Fallback Only):**
+   - If Salesforce sends full records instead of partial deltas, compare incoming keys against `last_sf_snapshot` and drop unchanged keys before evaluating timestamps.
+6. **Apply Per-Field Conflict & Ordering Merge:**
+   - For each field in `changedFields`, compare incoming `occurredAt` against `field_versions[field].updated_at` (Sections 7 & 8). Collect only fields that win and whose new value differs from the current column value (`old_value IS DISTINCT FROM new_value`).
+7. **Commit State, Audit Log & Watermark (Never Enqueue Outbox):**
+   - Update winning columns, `field_versions`, `row_version = row_version + 1`, and `updated_at`.
+   - Insert one immutable row per mutated field into `field_audit_log` (`source = 'salesforce'`, `event_id = $1`).
+   - Advance `sync_watermarks.last_successful_webhook_at = GREATEST(last_successful_webhook_at, occurredAt)`.
+   - Update `inbound_webhook_events.outcome` (`'applied'`, `'ignored_stale'`, or `'noop'`).
+   - **No insert into `sync_outbox`:** Inbound Salesforce mutations never trigger an outbound API call back to Salesforce.
+8. **Return `200 OK`:**
+   - Commit the transaction and respond `200 OK` (target p95 `< 50 ms`, well inside Salesforce's webhook timeout). If PostgreSQL times out or hits a transient error, roll back cleanly and return `503 Service Unavailable` so Salesforce retries safely.
+
+### 5.2 Inbound 30-Second SLA Latency Budget
+- Salesforce webhook dispatch after commit: `1–3 s`
+- `portal-api` signature check + single-row Postgres transaction: `< 0.1 s`
+- **Total end-to-end inbound latency:** **~1–4 seconds** (leaving >25 seconds of margin under the 30-second SLA).
+
 ## 6. Outbound Path (Portal -> Salesforce)
+
+### 6.1 Enqueueing Portal Writes (`portal-api`)
+When a user creates or updates a Customer or Contact in the portal:
+1. `portal-api` extracts `actor` from the authenticated session/JWT and rejects stale updates with `409 Conflict` if `If-Match` does not equal `row_version`.
+2. Inside **one PostgreSQL transaction**, `portal-api` increments `row_version` and `portal_seq`, updates the record + `field_versions` using `clock_timestamp()`, appends mutated fields to `field_audit_log` (`source = 'portal'`), and inserts a `PENDING` row into `sync_outbox` containing only the changed fields and `portal_seq`.
+3. Because the record update and `sync_outbox` insert commit atomically, no portal save can ever be lost—even if `portal-api` crashes immediately after responding or Salesforce is unreachable for 6 hours.
+
+### 6.2 Claiming, Ordering & Crash Recovery (`sync-worker`)
+`sync-worker` polls `sync_outbox` every `100 ms` when active (using the partial index `idx_outbox_poll`) and enforces three invariants before making any HTTP call:
+
+```sql
+-- Claim up to 50 eligible rows without blocking concurrent worker loops
+WITH candidate AS (
+    SELECT o.id
+    FROM sync_outbox o
+    LEFT JOIN contacts ct ON o.entity_type = 'contact' AND o.entity_id = ct.id
+    LEFT JOIN customers cu ON ct.customer_id = cu.id
+    WHERE o.status = 'PENDING'
+      AND o.next_attempt_at <= clock_timestamp()
+      -- 1. Strict per-record FIFO ordering: no older uncommitted sequence for the same record
+      AND NOT EXISTS (
+          SELECT 1 FROM sync_outbox prev
+          WHERE prev.entity_type = o.entity_type
+            AND prev.entity_id = o.entity_id
+            AND prev.portal_seq < o.portal_seq
+            AND prev.status IN ('PENDING', 'IN_FLIGHT')
+      )
+      -- 2. Parent-before-child ordering: Contact CREATE waits until parent Customer has sf_id
+      AND NOT (
+          o.entity_type = 'contact'
+          AND o.operation = 'CREATE'
+          AND cu.sf_id IS NULL
+      )
+    ORDER BY o.next_attempt_at ASC, o.id ASC
+    LIMIT 50
+    FOR UPDATE OF o SKIP LOCKED
+)
+UPDATE sync_outbox o
+SET status = 'IN_FLIGHT',
+    next_attempt_at = clock_timestamp() + INTERVAL '30 seconds' -- crash-recovery lease
+FROM candidate
+WHERE o.id = candidate.id
+RETURNING o.*;
+```
+
+- **Crash recovery:** If `sync-worker` crashes or restarts mid-request, any `IN_FLIGHT` row whose 30-second lease (`next_attempt_at`) has expired is automatically reclaimed by a background sweeper (`SET status = 'PENDING'`) on startup—guaranteeing zero lost jobs across restarts.
+
+### 6.3 Rate-Limited Salesforce Execution (`<= 80 RPS`)
+1. **Token-Bucket Limiter (80 RPS):** Before every outbound HTTP call—including retries and post-outage SOQL backfill requests—`sync-worker` acquires 1 token from a centralized token bucket refilling at **80 tokens/sec** (burst capacity `80`). Outbound calls never exceed **80 RPS**, preserving a 20 RPS safety buffer below Salesforce's 100 RPS hard cap.
+2. **Idempotent Create (`POST`):**
+   - Calls `POST /services/data/vXX.0/sobjects/{Account|Contact}` passing `Portal_UUID__c = entity_id` (an External ID field on Salesforce). If a network timeout causes a retry after Salesforce already created the record, Salesforce deduplicates on `Portal_UUID__c` instead of creating a duplicate record.
+   - On `201 Created`, writes the returned `sf_id` to `customers` or `contacts` and marks the outbox row `DONE`.
+3. **Partial Update (`PATCH`):**
+   - Calls `PATCH /services/data/vXX.0/sobjects/{Account|Contact}/{sf_id}` with `changed_fields`. On `200 OK` or `204 No Content`, marks the outbox row `DONE`.
+
+### 6.4 Backoff & Failure Handling
+- **`429 Too Many Requests` / `REQUEST_LIMIT_EXCEEDED`:** Honors Salesforce's `Retry-After` header if present; otherwise pauses token issuance globally and schedules `next_attempt_at` with exponential backoff + jitter (`1s -> 2s -> 4s -> 8s ... max 60s`), incrementing `attempt_count`.
+- **`5xx` / Connection Timeout:** Retries with exponential backoff + jitter (counted against the 80 RPS budget). During a sustained Salesforce outage (3+ consecutive `5xx`/timeout failures), the circuit breaker switches to a low-rate probe (`1 req / 15s`) so workers do not burn CPU spinning while Salesforce is down (Section 10).
+- **`400` / `422` Validation Errors:** Permanent data/schema rejections transition immediately to `DEAD_LETTER` with `last_error` saved and trigger an alert rather than retrying endlessly.
+
+### 6.5 Outbound 30-Second SLA Latency Budget
+- Portal DB commit: `< 0.05 s`
+- Worker poll + token acquisition: `0.10–0.20 s`
+- Salesforce REST `POST`/`PATCH` round-trip: `0.15–0.50 s`
+- **Total steady-state outbound latency:** **under 1 second** (leaving >29 seconds of margin under the 30-second SLA).
 
 ## 7. Conflict Resolution Rule
 
