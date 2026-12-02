@@ -164,6 +164,7 @@ CREATE TABLE field_audit_log (
     changed_by       VARCHAR(128) NOT NULL,
     source           VARCHAR(16) NOT NULL CHECK (source IN ('portal', 'salesforce', 'backfill')),
     event_id         VARCHAR(128),
+    is_current       BOOLEAN NOT NULL DEFAULT TRUE,
     occurred_at      TIMESTAMPTZ NOT NULL,
     recorded_at      TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
@@ -195,6 +196,7 @@ CREATE TABLE sync_outbox (
                      CHECK (status IN ('PENDING', 'IN_FLIGHT', 'DONE', 'DEAD_LETTER')),
     attempt_count    INT NOT NULL DEFAULT 0,
     next_attempt_at  TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    locked_until     TIMESTAMPTZ,
     last_error       TEXT,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
@@ -233,7 +235,7 @@ CREATE INDEX idx_echo_fingerprints_expires ON outbound_echo_fingerprints (expire
 ### 4.2 Key Modeling Decisions
 - **Internal UUIDs (`id`) vs. Salesforce IDs (`sf_id`):** Portal records are addressed internally by immutable `UUID`, so a Contact created in the portal can immediately reference `contacts.customer_id` even when Salesforce is down for 6 hours and `customers.sf_id` is still `NULL`.
 - **Single-row conflict evaluation (`field_versions JSONB`):** With only 3 synced fields on `customers` and 6 on `contacts`, storing per-field `{ "updated_at", "source", "seq" }` inside `field_versions` avoids a 5M-row secondary metadata table and keeps every merge inside one primary-key row lock (`SELECT ... FOR UPDATE`).
-- **Append-only audit trail:** `field_audit_log` writes one row per mutated field (only when `old_value IS DISTINCT FROM new_value`), preventing no-op updates or stale webhooks from bloating history while guaranteeing full traceability of who changed each value and when.
+- **Append-only audit trail:** `field_audit_log` writes one row per mutated field (only when `old_value IS DISTINCT FROM new_value`), preventing no-op updates from bloating history while preserving stale out-of-order events (`is_current = FALSE`) and guaranteeing full traceability of who changed each value and when.
 
 ## 5. Inbound Path (Salesforce -> Portal)
 
