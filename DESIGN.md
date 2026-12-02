@@ -111,6 +111,118 @@ Implementation follows **irreversible risk first**—securing data integrity, or
 
 ## 4. Data Model
 
+Designed for **5 million total records** (`customers` + `contacts`) in PostgreSQL, keeping current state, per-field version timestamps, immutable audit history, webhook deduplication, and the durable outbound queue cleanly separated.
+
+### 4.1 Core Tables and Indexes
+
+```sql
+-- 1. Customers (~1M rows; sf_id is NULL until initial outbound create succeeds)
+CREATE TABLE customers (
+    id               UUID PRIMARY KEY,
+    sf_id            VARCHAR(18) UNIQUE,
+    name             TEXT NOT NULL,
+    status           VARCHAR(50) NOT NULL,
+    owner            VARCHAR(64) NOT NULL,
+    row_version      INT NOT NULL DEFAULT 1,
+    portal_seq       BIGINT NOT NULL DEFAULT 0,
+    -- Per-field metadata: {"name": {"updated_at": "...", "source": "portal|salesforce", "seq": 4}, ...}
+    field_versions   JSONB NOT NULL,
+    -- Optional snapshot used only if Salesforce sends full-record webhooks instead of deltas
+    last_sf_snapshot JSONB,
+    created_at       TIMESTAMPTZ NOT NULL,
+    updated_at       TIMESTAMPTZ NOT NULL
+);
+
+-- 2. Contacts (~4M rows; linked to parent customer via internal UUID)
+CREATE TABLE contacts (
+    id               UUID PRIMARY KEY,
+    sf_id            VARCHAR(18) UNIQUE,
+    customer_id      UUID NOT NULL REFERENCES customers(id),
+    full_name        TEXT NOT NULL,
+    phone            VARCHAR(50),
+    email            VARCHAR(255),
+    city             VARCHAR(120),
+    owner            VARCHAR(64) NOT NULL,
+    row_version      INT NOT NULL DEFAULT 1,
+    portal_seq       BIGINT NOT NULL DEFAULT 0,
+    field_versions   JSONB NOT NULL,
+    last_sf_snapshot JSONB,
+    created_at       TIMESTAMPTZ NOT NULL,
+    updated_at       TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX idx_contacts_customer_id ON contacts (customer_id);
+
+-- 3. Immutable per-field audit history (preserves prior values, actor, source, and timestamp)
+CREATE TABLE field_audit_log (
+    id               BIGSERIAL PRIMARY KEY,
+    entity_type      VARCHAR(16) NOT NULL CHECK (entity_type IN ('customer', 'contact')),
+    entity_id        UUID NOT NULL,
+    field_name       VARCHAR(64) NOT NULL,
+    old_value        TEXT,
+    new_value        TEXT,
+    changed_by       VARCHAR(128) NOT NULL,
+    source           VARCHAR(16) NOT NULL CHECK (source IN ('portal', 'salesforce', 'backfill')),
+    event_id         VARCHAR(128),
+    occurred_at      TIMESTAMPTZ NOT NULL,
+    recorded_at      TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE INDEX idx_audit_entity_time ON field_audit_log (entity_type, entity_id, occurred_at DESC);
+
+-- 4. Inbound webhook deduplication ledger
+CREATE TABLE inbound_webhook_events (
+    event_id         VARCHAR(128) PRIMARY KEY,
+    entity_type      VARCHAR(16) NOT NULL,
+    sf_record_id     VARCHAR(18) NOT NULL,
+    occurred_at      TIMESTAMPTZ NOT NULL,
+    outcome          VARCHAR(32) NOT NULL, -- 'applied' | 'ignored_echo' | 'ignored_stale' | 'noop'
+    processed_at     TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE INDEX idx_webhook_events_processed_at ON inbound_webhook_events (processed_at);
+
+-- 5. Transactional outbound queue (survives restarts and 6-hour Salesforce outages)
+CREATE TABLE sync_outbox (
+    id               BIGSERIAL PRIMARY KEY,
+    entity_type      VARCHAR(16) NOT NULL CHECK (entity_type IN ('customer', 'contact')),
+    entity_id        UUID NOT NULL,
+    operation        VARCHAR(16) NOT NULL CHECK (operation IN ('CREATE', 'UPDATE')),
+    changed_fields   JSONB NOT NULL,
+    portal_seq       BIGINT NOT NULL,
+    occurred_at      TIMESTAMPTZ NOT NULL,
+    status           VARCHAR(16) NOT NULL DEFAULT 'PENDING'
+                     CHECK (status IN ('PENDING', 'IN_FLIGHT', 'DONE', 'DEAD_LETTER')),
+    attempt_count    INT NOT NULL DEFAULT 0,
+    next_attempt_at  TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    last_error       TEXT,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+);
+
+-- Partial index keeps worker polling O(log N) over active rows even with 300k+ backlog items
+CREATE INDEX idx_outbox_poll
+    ON sync_outbox (next_attempt_at, id)
+    WHERE status = 'PENDING';
+
+-- Enforces per-record ordering and parent-before-child checks
+CREATE INDEX idx_outbox_entity_seq
+    ON sync_outbox (entity_type, entity_id, portal_seq)
+    WHERE status IN ('PENDING', 'IN_FLIGHT');
+
+-- 6. Watermarks for post-outage Salesforce SOQL backfill
+CREATE TABLE sync_watermarks (
+    entity_type                VARCHAR(16) PRIMARY KEY,
+    last_successful_webhook_at TIMESTAMPTZ NOT NULL,
+    last_backfill_cursor       TEXT,
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+);
+```
+
+### 4.2 Key Modeling Decisions
+- **Internal UUIDs (`id`) vs. Salesforce IDs (`sf_id`):** Portal records are addressed internally by immutable `UUID`, so a Contact created in the portal can immediately reference `contacts.customer_id` even when Salesforce is down for 6 hours and `customers.sf_id` is still `NULL`.
+- **Single-row conflict evaluation (`field_versions JSONB`):** With only 3 synced fields on `customers` and 6 on `contacts`, storing per-field `{ "updated_at", "source", "seq" }` inside `field_versions` avoids a 5M-row secondary metadata table and keeps every merge inside one primary-key row lock (`SELECT ... FOR UPDATE`).
+- **Append-only audit trail:** `field_audit_log` writes one row per mutated field (only when `old_value IS DISTINCT FROM new_value`), preventing no-op updates or stale webhooks from bloating history while guaranteeing full traceability of who changed each value and when.
+
 ## 5. Inbound Path (Salesforce -> Portal)
 
 ## 6. Outbound Path (Portal -> Salesforce)
