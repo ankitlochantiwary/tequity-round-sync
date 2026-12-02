@@ -2,41 +2,32 @@
 
 ## 1. Assumptions and Open Questions
 
-Because the brief leaves traffic volume, webhook payload shape, outage backfill capabilities, portal concurrency, and portal timestamps unspecified, the design locks in the following engineering assumptions. Each item notes the open question to confirm with the client and how the architecture shifts if the answer flips.
+Before locking the design, we explicitly resolve the five silent gaps in the specification plus three foundational technical assumptions. Each assumption includes what changes in the design if the client answers the other way.
 
-### 1.1 Peak & Quiet Edit Rates and Outbound Rate Ceiling
-- **Open Question:** What are the peak and quiet-hour edit rates (edits/sec) across the 5 million records on both sides, and can we batch updates via Salesforce's Composite/Collections API or must each edit be a single-record API call?
-- **Assumption:**
-  - **Portal edit rate:** **15 edits/sec** at peak (54,000 edits/hour) and **2 edits/sec** during quiet hours (7,200 edits/hour).
-  - **Salesforce edit rate:** **15 edits/sec** at peak and **2 edits/sec** during quiet hours (inbound webhooks do not count against our 100 RPS outbound cap).
-  - **Call granularity & worker ceiling:** Each portal save maps to **1 single-record Salesforce API call** (`POST` for create, `PATCH` for update). Our sync worker enforces a hard ceiling of **80 RPS**—leaving **20 RPS** (20%) headroom under Salesforce's 100 RPS cap for retries and burst safety.
-- **If the answer goes the other way:** If peak portal traffic exceeds 80 edits/sec, single-record calls can never drain an outage backlog; we would coalesce multiple pending edits per record in the outbox and switch to Salesforce's batched `sObject Collections` API (up to 200 records per request).
+### 1.1 Silent Gaps Resolved
 
-### 1.2 Webhook Payload Scope (Partial Delta vs. Full Record)
-- **Open Question:** Does a Salesforce webhook send only the modified fields (`changedFields` as shown in the sample payload), or does it send the entire record snapshot on every change?
-- **Assumption:** Webhooks carry **changed fields only** (`changedFields`). We apply only the keys present in `changedFields` and leave all other columns untouched.
-- **Rule for the opposite case:** If Salesforce sends the full record on every webhook, we store a `last_sf_snapshot` (`JSONB`) column per record in Postgres and diff incoming fields against that snapshot—applying only fields whose values actually changed so stale Salesforce fields never overwrite newer portal edits or pollute audit history.
+| Area | Locked Assumption | What Changes If the Answer Goes the Other Way |
+| :--- | :--- | :--- |
+| **Traffic & Rate Budget** | Across 5M B2B records (approx. 1M Customers, 4M Contacts), traffic is diurnal: **15 edits/sec peak** and **2 edits/sec quiet** on both sides. We cap our outbound sync worker at **80 RPS**, reserving 20 RPS (20% headroom) under Salesforce's 100 RPS ceiling (which includes retries). | If sustained peak exceeds 80 RPS, single-record REST PATCHes cannot keep up; we must introduce Salesforce Composite API batching (up to 25 subrequests per call) or Bulk API 2.0 for non-urgent updates. |
+| **Webhook Payload Shape** | Salesforce webhooks deliver partial payloads containing only `changedFields` (matching the sample JSON). | If Salesforce sends the full record on every webhook, `portal-api` cannot overwrite all columns blindly—it must diff incoming fields against `sf_last_known_state` so untouched fields never overwrite newer portal edits. |
+| **6-Hour Outage Inbound Recovery** | Salesforce does not automatically replay webhooks dropped during a 6-hour outage, but exposes standard REST/SOQL querying (`WHERE SystemModstamp >= :watermark`) sharing our 80 RPS budget. | If we have zero query access to Salesforce, any CRM edits made during the 6-hour outage remain missing in Postgres until a sales rep next edits those records. |
+| **Portal Timestamp, Ordering & Actor** | Because portal save requests omit a timestamp, `portal-api` assigns server UTC `clock_timestamp()` and a monotonically increasing `portal_seq` inside the Postgres transaction, and derives `changed_by` from the authenticated JWT session. We trust `portal_seq` for same-record portal ordering and UTC `clock_timestamp()` for cross-system comparison against Salesforce. | If portal clients are offline-capable and supply client timestamps, we must validate bounded clock drift on ingress and reject or clamp out-of-range client clocks. |
+| **Concurrent Portal Edits** | Enforced synchronously via optimistic locking (`row_version`). When User A and User B edit the same field concurrently, User A's write commits, **User B sees** HTTP `409 Conflict` with User A's fresh record state so they can refresh and retry, and **Salesforce receives** only User A's committed write (User B's rejected edit never enters `sync_outbox`). | If the Portal UI cannot handle `409 Conflict` refresh prompts, we fall back to field-level Last-Write-Wins (LWW) using server-assigned UTC `clock_timestamp()` and `portal_seq`, sending both updates in order to Salesforce while preserving both edits in `field_audit_log`. |
 
-### 1.3 Recovering Missed Salesforce Changes After the 6-Hour Outage
-- **Open Question:** Once Salesforce recovers from a 6-hour outage, can we query Salesforce for records modified during that window, or are dropped webhooks permanently lost?
-- **Assumption:** Salesforce exposes its standard authenticated Query/SOQL endpoint (`GET /services/data/vXX.0/query`), allowing our recovery job to paginate records where `SystemModstamp >= :last_successful_webhook_at`. Backfill queries share the same **80 RPS** outbound budget.
-- **If the answer goes the other way:** If no read/query API is available to us, any edit whose webhook was dropped during the 6-hour outage cannot be recovered automatically and requires an out-of-band CSV reconciliation export from the client's Salesforce admin.
+### 1.2 Additional Technical Assumptions
 
-### 1.4 Concurrent Portal Edits to the Same Field
-- **Open Question:** When two portal users edit the same field on the same record simultaneously, what does the second user see and what gets synced to Salesforce?
-- **Assumption:** The portal enforces **optimistic concurrency control** via an integer `row_version` on every customer and contact row. User A's save increments `row_version` and succeeds; User B's save (submitted with the stale `row_version`) is rejected with `409 Conflict` and returns User A's committed value so User B can intentionally re-apply if needed. Only committed saves enter the outbound queue.
-- **If the answer goes the other way:** If product requirements forbid blocking User B (silent Last-Write-Wins), both saves commit sequentially in Postgres (recording both transitions in the audit log), and the outbound worker sends both updates in sequence (or coalesces to User B's value if User A's call has not yet left the outbox).
+- **Dedicated Integration User (`portal-sync@client.example`):** `sync-worker` authenticates to Salesforce as a dedicated service account so webhooks triggered by our own API writes carry `changedBy = "portal-sync@client.example"` (paired with per-field echo fingerprints). *If opposite:* If Salesforce shares a generic API user across multiple integrations or masks `changedBy`, we drop actor filtering and rely solely on per-field `outbound_echo_fingerprints`.
+- **Clock Skew & Tie-Breaking (NTP <= 2 seconds):** Salesforce and PostgreSQL clocks are NTP-synchronized within 2 seconds of UTC. *If opposite:* If cross-system drift exceeds 2 seconds, we cannot trust raw wall-clock comparisons and must adopt Salesforce `SystemModstamp` returned on each API response as a single monotonic clock.
+- **ID Mapping & Create Idempotency (`External_Id__c`):** Portal-created records receive an immediate Postgres UUID (`id`) with `sf_id = NULL`, and Salesforce exposes a unique custom `External_Id__c` field mapped to our UUID so timed-out creates retry as idempotent upserts. *If opposite:* If Salesforce admins cannot add `External_Id__c`, the worker must query Salesforce by a unique natural key (such as Contact `email`) before retrying an ambiguous POST timeout, or route unresolved collisions to `DEAD_LETTER`.
 
-### 1.5 Portal Timestamp and Actor Authority
-- **Open Question:** Since the sample portal edit payload contains `editedBy` and `changedFields` with no timestamp, what is the authoritative source for edit time and actor identity?
-- **Assumption:** The portal backend never trusts client clocks or client-supplied user strings. It extracts `actor` from the authenticated user's server-side session/JWT and stamps `occurred_at` using Postgres `clock_timestamp()` (UTC) inside the write transaction, alongside a per-record monotonic `portal_seq` (`BIGINT`) for strict local ordering.
-- **If the answer goes the other way:** If offline or batch clients must submit pre-stamped edits, we validate `actor` against an active user allowlist and clamp client timestamps within a strict ±30-second tolerance of server receipt time.
+### 1.3 Open Questions Before Production Lock
 
-### 1.6 Additional Technical Assumptions (Loop Detection, Clocks, and Creates)
-- **Integration user identity (Loop prevention):** Our outbound worker authenticates to Salesforce using a dedicated service account (`portal-sync@client.example`), so webhooks triggered by our own API updates arrive with `changedBy = "portal-sync@client.example"`. *(If Salesforce instead stamps the human user or masks `changedBy`, we fall back to matching a short-lived outbound fingerprint `(record_id, field, value_hash)` stored when we call Salesforce.)*
-- **Clock synchronization:** Salesforce (`occurredAt`) and Postgres (`clock_timestamp()`) are NTP-synchronized within ~1–2 seconds, making timestamp comparison reliable for cross-system same-field conflicts. *(If clock skew exceeds 5 seconds, we break ties using static field ownership—e.g., Salesforce wins ties on `phone`, Portal wins ties on `city`.)*
-- **Create ID mapping & parent ordering:** Records created in the portal receive an internal UUID immediately; the Salesforce `recordId` (`001...` / `003...`) is populated asynchronously once the outbound worker creates the record in Salesforce, enforcing parent `Customer` creation before dependent `Contact` creation.
-
+- **Salesforce Flows, triggers & validation rules:** Do automated Flows mutate synced fields (such as `owner` or `status`) during our `PATCH`, and can validation rules reject partial updates that omit unrelated required fields?
+- **Webhook authentication mechanism:** Can Salesforce sign outbound webhook payloads with HMAC-SHA256, or must `portal-api` rely on mutual TLS or Salesforce IP allowlisting?
+- **Change Data Capture (CDC) vs. SOQL catch-up:** Because SOQL queries filtered by `SystemModstamp` can miss brief in-flight transactions at the timestamp boundary, is Salesforce Change Data Capture (CDC) or the Replication API licensed for outage recovery instead of overlapping SOQL windows?
+- **Initial 5M-record seeding:** How do we bootstrap the existing 5M records before enabling live webhooks (e.g., Bulk API 2.0 snapshot paired with a `SystemModstamp` cutover watermark)?
+- **Deletes, merges & Lead conversions:** When v2 introduces deletes and Account merges, should Postgres soft-delete records, cascade-reassign child Contacts, or hard-delete them?
+- **PII & retention on `field_audit_log`:** Does compliance (GDPR/DPDP right-to-erasure) require redacting historical `phone`/`email` values in `field_audit_log`, changing it from strictly immutable to redactable or crypto-shredded?
 ## 2. Systems, Boundaries, and Interfaces
 
 ### 2.1 Topology: Two Processes Decoupled by PostgreSQL
