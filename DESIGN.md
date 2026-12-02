@@ -39,7 +39,75 @@ Because the brief leaves traffic volume, webhook payload shape, outage backfill 
 
 ## 2. Systems, Boundaries, and Interfaces
 
+### 2.1 Topology: Two Processes Decoupled by PostgreSQL
+Tequity runs **two separate deployable processes**—`portal-api` and `sync-worker`—decoupled by **PostgreSQL** as the durable state and queue boundary:
+
+```text
++-------------------+                              +---------------------------------------+
+|  Portal Web UI    |                              |            Salesforce CRM             |
++---------+---------+                              +---+-------------------------------+---+
+          | HTTPS (Session/JWT)                        | Inbound Webhook               ^ Outbound REST
+          v                                            | POST /webhooks/salesforce     | (<= 80 RPS)
++---------+--------------------------------------------+---+                           |
+|                       portal-api                         |                           |
+|  - Validates auth/HMAC signatures & payload schemas      |                           |
+|  - Runs per-field conflict merge & dedup/loop checks     |                           |
+|  - Commits state + audit + outbox in 1 DB transaction    |                           |
++-----------------------------+----------------------------+                           |
+                              | SQL (ACID)                                             |
+                              v                                                        |
++-----------------------------+----------------------------+                           |
+|                       PostgreSQL                         |                           |
+|  - customers / contacts (current state + field versions) |                           |
+|  - field_audit_log (immutable per-field history)         |                           |
+|  - inbound_webhook_events (dedup ledger)                 |                           |
+|  - sync_outbox (durable outbound queue)                  |                           |
++-----------------------------+----------------------------+                           |
+                              ^ SQL (FOR UPDATE SKIP LOCKED)                           |
+                              |                                                        |
++-----------------------------+----------------------------+                           |
+|                      sync-worker                         +---------------------------+
+|  - Polls sync_outbox & enforces 80 RPS token bucket      |
+|  - Handles 429/5xx exponential backoff & crash recovery  |
+|  - Runs post-outage SOQL SystemModstamp backfill         |
++----------------------------------------------------------+
+```
+
+**Why two processes instead of one:**
+- **Failure and load isolation:** Draining a 6-hour outage backlog (hundreds of thousands of rows) or sleeping on Salesforce `429` backoffs never starves HTTP worker threads, event-loop latency, or DB connection pools serving live portal users and incoming Salesforce webhooks.
+- **Independent scaling and restarts:** `portal-api` scales horizontally behind a load balancer for low-latency HTTP responses, while `sync-worker` runs with a centralized rate limiter so total outbound traffic never crosses 80 RPS across worker restarts.
+
+### 2.2 Who Calls Whom and Network Boundaries
+1. **Portal UI -> `portal-api` (HTTPS):** Authenticated portal users create or update Customers and Contacts. `portal-api` never calls Salesforce inline during a user request; it commits to Postgres and returns immediately.
+2. **Salesforce -> `portal-api` (HTTPS):** Salesforce pushes change events to `POST /webhooks/salesforce` over TLS with an HMAC-SHA256 signature header. `portal-api` validates the signature, processes the event atomically in Postgres, and returns `200 OK` within `< 200ms` so Salesforce does not time out and retry.
+3. **`sync-worker` -> PostgreSQL (Internal VPC TLS):** `sync-worker` claims due rows from `sync_outbox` using `SELECT ... FOR UPDATE SKIP LOCKED` and persists Salesforce IDs, sync status, and backoff timers back to Postgres.
+4. **`sync-worker` -> Salesforce REST API (HTTPS):** `sync-worker` authenticates via OAuth 2.0 client credentials / JWT bearer flow as `portal-sync@client.example` and calls Salesforce's standard REST endpoints under a strict 80 RPS cap.
+
+### 2.3 Side-by-Side Interface Contracts
+
+| Interface | Caller -> Callee | Contract & Key Guarantees |
+| :--- | :--- | :--- |
+| **Portal Write API** | Portal UI -> `portal-api` | `POST /api/v1/{customers,contacts}` and `PATCH /api/v1/{customers,contacts}/:id`. Requires `If-Match: <row_version>` on updates; assigns server `actor` and UTC `clock_timestamp()`; writes record, audit rows, and `sync_outbox` entry in one transaction. |
+| **Webhook Receiver** | Salesforce -> `portal-api` | `POST /webhooks/salesforce`. Verifies `X-SF-Signature` (HMAC-SHA256); enforces idempotency on `eventId`; runs loop filter and per-field timestamp merge; returns `200 OK` on applied, duplicate, stale, or ignored echo events (`401` on bad signature, `503` on transient DB failure). |
+| **Salesforce Record API** | `sync-worker` -> Salesforce | `POST /services/data/vXX.0/sobjects/{Account,Contact}` (creates) and `PATCH /services/data/vXX.0/sobjects/{Account,Contact}/{sf_id}` (updates). Enforces 80 RPS budget (retries included); parent `Account` must succeed before dependent `Contact` `POST`. |
+| **Salesforce Query API** | `sync-worker` -> Salesforce | `GET /services/data/vXX.0/query?q=SELECT+...+WHERE+SystemModstamp>=:watermark`. Used post-outage to recover webhooks dropped while Salesforce or our ingress was unreachable. |
+
 ## 3. Subproblems in Build Order
+
+Implementation follows **irreversible risk first**—securing data integrity, ordering, and loop prevention before wiring live outbound mutations:
+
+1. **Step 1 (Highest Risk): Core Schema, Field-Level Merge & Immutable Audit Log**
+   - *What we build:* PostgreSQL tables (`customers`, `contacts`, `field_audit_log`), per-field `last_updated_at` / `last_source` metadata, optimistic `row_version` checks, and the deterministic field-merge function.
+   - *Why first:* Corrupting customer data, letting concurrent edits to different fields overwrite each other, or losing prior field values cannot be repaired once live traffic flows. Verified first with unit tests covering concurrent cross-field and same-field edits.
+2. **Step 2: Inbound Webhook Receiver, Idempotency & Loop Suppression**
+   - *What we build:* `POST /webhooks/salesforce` with HMAC verification, `inbound_webhook_events` unique `event_id` deduplication, per-field `occurredAt` ordering guards, and `portal-sync` loop filtering.
+   - *Why second:* Replaying duplicate webhooks, applying delayed out-of-order events, or echoing our own updates into an infinite loop immediately corrupts state and burns Salesforce API quota.
+3. **Step 3: Transactional Outbox & Rate-Limited Outbound Worker (`<= 80 RPS`)**
+   - *What we build:* `sync_outbox` table written inside portal transactions, `sync-worker` polling loop with `SKIP LOCKED`, parent-before-child (`Customer` -> `Contact`) dependency gating, persistent retry/backoff state, and the 80 RPS token-bucket limiter.
+   - *Why third:* Guarantees zero lost portal edits across worker crashes or a 6-hour Salesforce outage while ensuring we never violate Salesforce's 100 RPS ceiling during backlog drains.
+4. **Step 4: Post-Outage Watermark Backfill & SLA Observability**
+   - *What we build:* Paginated SOQL `SystemModstamp` reconciliation job triggered after outage recovery, plus metrics and pager alerts tied to the 30-second sync SLA and 80 RPS ceiling.
+   - *Why fourth:* Depends on Steps 1–3 already being idempotent and conflict-safe so replayed/backfilled records merge cleanly without duplicating audit rows or triggering outbound echoes.
 
 ## 4. Data Model
 
