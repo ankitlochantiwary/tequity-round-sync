@@ -326,9 +326,56 @@ RETURNING o.*;
 
 ## 7. Conflict Resolution Rule
 
+Concurrency is resolved **per field** using `field_versions[field].updated_at`, never by overwriting whole rows:
+
+### 7.1 Cross-System Edits (Portal vs. Salesforce)
+- **Different fields edited concurrently (e.g., Sales updates `phone` in Salesforce while Finance updates `city` in Portal):**
+  - **Rule:** **Both edits survive.** `portal-api` evaluates `occurredAt` solely against `field_versions["phone"].updated_at`, updates `phone`, and leaves `city` untouched. Meanwhile, `sync-worker` sends a partial `PATCH` containing only `{ "city": "Noida" }`, preserving Salesforce's new `phone`.
+- **Same field edited concurrently on both sides (e.g., both edit `city`):**
+  - **Rule:** **Field-level Last-Write-Wins (LWW) on UTC timestamps:**
+    - If `sf.occurredAt > field_versions[field].updated_at`, Salesforce wins: Postgres updates `city`, advances `field_versions["city"]`, and appends the transition to `field_audit_log`.
+    - If `sf.occurredAt < field_versions[field].updated_at`, Portal wins: Postgres keeps the Portal value, records `outcome = 'ignored_stale'` in `inbound_webhook_events`, and `sync-worker`'s queued `PATCH` updates Salesforce so both systems converge on the Portal value.
+  - **Exact tie / clock-skew tie-breaker:** If `sf.occurredAt == field_versions[field].updated_at` (or falls within a 2-second NTP skew tie window), deterministic field ownership breaks the tie (matching Section 1.6: Salesforce wins ties on `phone` and `owner`; Portal wins ties on `city`, `name`, `status`, `email`, and `full_name`).
+
+### 7.2 Same-Side Concurrent Portal Edits
+- Two portal users editing **different fields** succeed sequentially (each transaction locks the row briefly with `SELECT ... FOR UPDATE`).
+- Two portal users editing the **same field** simultaneously are guarded by `If-Match: <row_version>`: the first save increments `row_version` and queues to `sync_outbox`; the second save fails fast with `409 Conflict` returning the committed value so the second user can explicitly re-apply rather than silently overwriting a teammate's edit.
+
+### 7.3 Audit History Guarantee
+- Every accepted state change—whether from Portal, Salesforce, or post-outage backfill—appends `(entity_type, entity_id, field_name, old_value, new_value, changed_by, source, occurred_at)` into `field_audit_log`, guaranteeing an immutable timeline of prior values, authors, and timestamps.
+
 ## 8. Duplicate and Out-of-Order Webhook Rules
 
+### 8.1 Duplicate Webhooks (Same `eventId` Delivered Twice)
+- **Rule:** **Database-enforced idempotency gate before any domain mutation.**
+- At the start of the webhook transaction, `portal-api` runs:
+  ```sql
+  INSERT INTO inbound_webhook_events (event_id, entity_type, sf_record_id, occurred_at, outcome)
+  VALUES ($1, $2, $3, $4, 'processing')
+  ON CONFLICT (event_id) DO NOTHING;
+  ```
+- Because `event_id` is the `PRIMARY KEY`, even two identical webhook deliveries arriving at the exact same millisecond are serialized by PostgreSQL: the first inserts `1` row and applies the event; the duplicate inserts `0` rows, skips domain updates and `field_audit_log` writes completely, and returns `200 OK`.
+
+### 8.2 Out-of-Order Webhooks (Older `occurredAt` Arrives After Newer `occurredAt`)
+- **Rule:** **Per-field monotonic timestamp guard (`incoming.occurredAt > field_versions[field].updated_at`).**
+- Example walkthrough:
+  1. `evt_2` (`phone = "+91-222"`, `occurredAt = 10:00:10Z`) arrives first, updates `phone`, and sets `field_versions["phone"].updated_at = 10:00:10Z`.
+  2. Delayed `evt_1` (`phone = "+91-111"`, `occurredAt = 10:00:04Z`) arrives three seconds later with a new `eventId`.
+  3. `evt_1` passes `inbound_webhook_events`, locks the row, and checks `10:00:04Z > 10:00:10Z` (`false`). `phone` remains `"+91-222"`, `field_audit_log` is not polluted with a regression, and `inbound_webhook_events` records `outcome = 'ignored_stale'` (preserving the rejected event's `event_id`, `sf_record_id`, and `occurred_at`).
+  4. **Mixed-age multi-field payload:** If `evt_1` modified both `phone` (stale) and `city` (newer than `field_versions["city"].updated_at`), the comparison runs per field—`city` updates while `phone` is skipped.
+
 ## 9. Sync Loop Prevention Rule
+
+When `sync-worker` writes a Portal change to Salesforce, Salesforce emits a webhook back to `portal-api`. Three independent layers prevent infinite ping-pong loops:
+
+1. **Structural Outbox Isolation:** `portal-api`'s webhook handler (`POST /webhooks/salesforce`) **never** inserts rows into `sync_outbox`. Only authenticated user mutations on the Portal API create outbound jobs.
+2. **Service Account + Per-Field Outbound Fingerprint (Outage-Safe):**
+   - `sync-worker` authenticates to Salesforce exclusively as `portal-sync@client.example`.
+   - Immediately **before** firing an outbound `POST`/`PATCH` (never at portal save time, so a 6-hour outage cannot expire the marker prematurely), `sync-worker` records a short-lived outbound echo fingerprint `(entity_type, sf_id, field_name, value_hash, sent_at)` with a 5-minute TTL.
+   - When a webhook arrives with `changedBy = 'portal-sync@client.example'`, `portal-api` checks each key in `changedFields` against active fingerprints:
+     - **Matching field + `value_hash`:** Recognized as our own echo, skipped without mutating state or audit logs, and the fingerprint is **deleted/consumed** immediately (so if a human user intentionally reverts the field back to that same value 10 seconds later, it syncs normally).
+     - **Non-matching extra field in the same webhook:** If a Salesforce Flow or trigger updated a secondary field (e.g., `status`) inside the same transaction as our `PATCH`, that non-echo field passes through normal timestamp merge into Postgres.
+3. **Human-Attributed API Fallback:** If Salesforce attributes API updates to the record owner instead of `portal-sync@client.example`, the same `(entity_type, sf_id, field_name, value_hash)` fingerprint check still catches and suppresses the echo within its 5-minute dispatch window.
 
 ## 10. 6-Hour Salesforce Outage and Backlog Math
 
